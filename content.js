@@ -1,5 +1,5 @@
 /**
- * Skool Magic Writer — content script (v1.1.42)
+ * Skool Magic Writer — content script (v1.1.45)
  *
  * Lives entirely inside Skool (no popup). Injects two buttons next to the
  * composer (✨ Magic Post, 📅 Schedule) and a calendar icon in the top bar.
@@ -287,8 +287,8 @@ function findComposerAnchor() {
 function findEditor() {
   const sels = ['div[contenteditable="true"].tiptap', 'div[contenteditable="true"].ProseMirror', 'div[contenteditable="true"]', 'textarea[name="content"]'];
   for (const s of sels) {
-    const e = document.querySelector(s);
-    if (e && e.offsetParent) return e;
+    const e = [...document.querySelectorAll(s)].find(node => node.getClientRects().length);
+    if (e) return e;
   }
   return null;
 }
@@ -299,14 +299,23 @@ function findEditor() {
 // produced by the empty <p> between paragraphs.
 function editorText(editor) {
   if (!editor) return '';
+  if (editor instanceof HTMLTextAreaElement) return editor.value.trim();
   const raw = (editor.innerText || editor.textContent || '').replace(/\u00a0/g, ' ');
   return raw.replace(/\n{3,}/g, '\n\n').trim();
 }
-function findTitleInput() {
-  return (
-    document.querySelector('input[placeholder="Title"]') ||
-    document.querySelector('input[placeholder*="title" i]')
-  );
+// Keep a generated title tied to its editor if Skool removes the title field.
+const generatedTitles = new WeakMap();
+function findTitleInput(editor = findEditor()) {
+  const fields = [...document.querySelectorAll(
+    ':is(input, textarea):is([placeholder*="title" i], [aria-label*="title" i], [name="title" i])'
+  )].filter(field => field.getClientRects().length && !field.closest('.skmw-overlay, .skmw-pop'));
+  // Prefer the closest shared container, even when another form comes first.
+  for (let root = editor?.parentElement; root; root = root.parentElement) {
+    const field = fields.find(candidate => root.contains(candidate));
+    if (field) return field;
+    if (root.matches('form, [role="dialog"], dialog')) break;
+  }
+  return null;
 }
 function setInput(input, value) {
   const proto = input instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
@@ -569,6 +578,10 @@ function injectStyles() {
     .skmw-pop .skmw-edit-header h3{margin:0;font-size:15px;color:#0A0A0A;flex:1;}
     .skmw-pop .skmw-edit-actions{display:flex;gap:8px;justify-content:flex-end;margin-top:16px;padding-top:14px;border-top:1.5px solid #f3f4f6;}
     .skmw-pop.editing{width:520px;}
+    .skmw-pop .skmw-edit-actions{flex-wrap:wrap;}
+    .skmw-edit-actions .skmw-btn{margin:0;padding:9px 12px;}
+    .skmw-edit-actions .skmw-btn:disabled{opacity:.55;cursor:wait;}
+    #skmw-e-now{background:${INK};color:white;}
     .skmw-pop .skmw-ac{display:inline-flex;margin:0;}
     .skmw-pop.editing #skmw-list{padding:8px 14px 14px;}
     /* Cap the popup height: ~7 items, then internal scroll — the panel must
@@ -580,6 +593,8 @@ function injectStyles() {
     .skmw-s-toprow{display:flex;gap:10px;}
     .skmw-s-toprow .col1{flex:1;min-width:0;}
     .skmw-s-toprow .col2{width:190px;flex-shrink:0;}
+    .skmw-s-toprow select{appearance:auto;width:100%;box-sizing:border-box;padding:9px 8px;border:2px solid #e5e7eb;border-radius:10px;font:inherit;font-size:14px;color:#0A0A0A;background:#fff;cursor:pointer;}
+    .skmw-s-toprow select:focus{border-color:${BRAND};}
     .skmw-s-toprow input{width:100%;box-sizing:border-box;}
     .skmw-linkrow{display:flex;align-items:center;gap:8px;margin-top:6px;}
     .skmw-linkrow input[type=checkbox]{margin:0;accent-color:${BRAND};cursor:pointer;flex-shrink:0;}
@@ -723,21 +738,13 @@ function injectScheduleInComposer() {
   const btn = el(`<button class="skmw-s-inline skmw-schedule-compose" type="button">📅 Schedule</button>`);
   btn.addEventListener('click', (e) => {
     e.stopPropagation();
-    // Save composer text to localStorage in case user cancels
     const editor = findEditor();
-    const titleInput = findTitleInput();
-    const body = editorText(editor);
-    const title = titleInput ? titleInput.value.trim() : '';
-
-    // Save to localStorage for restoration on cancel
-    const communityKey = location.href;
-    localStorage.setItem('skmw_saved_title_' + communityKey, title);
-    localStorage.setItem('skmw_saved_body_' + communityKey, body);
-
-    // Body only — the dialog reads the title from the composer's Title input
-    // on its own; concatenating it here duplicated it as the content's first
-    // line (published posts showed "Title\n\nTitle\n\n...", 2026-10-25).
-    openScheduleDialog(null, body);
+    const titleInput = findTitleInput(editor);
+    const content = editorText(editor);
+    const generated = generatedTitles.get(editor);
+    const title = titleInput ? titleInput.value.trim()
+      : (generated?.content === content ? generated.title : '');
+    openScheduleDialog(null, { title, content });
   });
   // Insert right after Cancel: [Cancel] [📅 Schedule] [Post wrapper]
   actionRow.insertBefore(btn, cancelBtn.nextSibling);
@@ -867,7 +874,7 @@ async function openMagicDialog() {
       if (!data.success || !data.text) throw new Error(data.error || 'No text returned');
       const attachGif = document.getElementById('skmw-magic-gif').checked;
    close();
-      await insertIntoComposer(data.text, attachGif);
+      await insertIntoComposer(data.text, attachGif, wantTitle);
       toast(attachGif ? '✅ Post generated and inserted (+ GIF)' : '✅ Post generated and inserted');
     } catch (e) {
       // Context died mid-run (extension reloaded/updated): the tab reloads
@@ -1026,7 +1033,7 @@ async function insertGif(searchQuery) {
 }
 
 // Insert a generated post (title = first line, body = rest) into Skool's composer
-async function insertIntoComposer(text, attachGif = false) {
+async function insertIntoComposer(text, attachGif = false, wantTitle = true) {
   // Make sure the composer is open
   if (!findEditor()) {
     const trigger = findText('Write something');
@@ -1036,7 +1043,7 @@ async function insertIntoComposer(text, attachGif = false) {
   if (!editor) { toast('❌ Could not open the composer'); return; }
 
   const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
-  const hasTitle = lines.length > 1;
+  const hasTitle = wantTitle && lines.length > 1;
   const title = hasTitle ? lines[0] : '';
   // Paragraphs keep a blank line between them, but consecutive list items
   // (bullets / numbers) join with a single line break — otherwise every item
@@ -1046,11 +1053,13 @@ async function insertIntoComposer(text, attachGif = false) {
     i === 0 ? l : acc + (isListItem(l) && isListItem(arr[i - 1]) ? '\n' : '\n\n') + l, '');
   const body = hasTitle ? joinBody(lines.slice(1)) : text;
 
+  generatedTitles.delete(editor);
   if (title) {
-    const titleInput = findTitleInput();
+    const titleInput = findTitleInput(editor);
     if (titleInput) { setInput(titleInput, title); await sleep(200); }
   }
   await typeInto(editor, body);
+  if (title) generatedTitles.set(editor, { title, content: editorText(editor) });
 
   if (attachGif) {
     const term = gifTermFrom(text);
@@ -1067,21 +1076,15 @@ async function insertIntoComposer(text, attachGif = false) {
 const gifDesc = (u, term) => u
   ? escapeHtml(u.slice(0, 60)) + (u.length > 60 ? '…' : '')
   : `search fallback “${escapeHtml(term || '')}”`;
-async function openScheduleDialog(post = null, prefillText = null) {
+async function openScheduleDialog(post = null, draft = null) {
   if (dialogOpen) return;
   dialogOpen = true;
   const slug = getSlug();
   const isEdit = !!post;
 
-  let content = '';
-  if (isEdit) content = post.content || '';
-  else if (prefillText) content = prefillText;
-  else { const ed = findEditor(); content = editorText(ed); }
-
-  // Title: first-class column now; legacy rows kept it as content's first
-  // line (≤120 chars) — extract it so it edits separately and publishes
-  // via the title column. Create mode captures the composer's title input.
-  let schedTitle = '';
+  let content = (post ?? draft)?.content ?? '';
+  let schedTitle = draft?.title ?? '';
+  // Only legacy saved posts may have a title embedded in the body.
   if (isEdit) {
     schedTitle = (post.title || '').trim();
     if (!schedTitle && content.includes('\n')) {
@@ -1091,8 +1094,6 @@ async function openScheduleDialog(post = null, prefillText = null) {
         content = content.split('\n').slice(1).join('\n').trim();
       }
     }
-  } else {
-    schedTitle = (findTitleInput()?.value || '').trim();
   }
   // Default: now + 15 minutes for new posts (user request 2026-10-25).
   let chosen = post ? new Date(post.scheduled_for) : defaultScheduleTime();
@@ -1102,7 +1103,7 @@ async function openScheduleDialog(post = null, prefillText = null) {
   // Capture the composer GIF once, before the dialog can close the composer —
   // the save handler reuses this snapshot instead of re-querying the DOM.
   const composerGif = isEdit ? null : findComposerGif();
-  const composerTopic = findComposerTopic();
+  const composerTopic = isEdit ? post.category : findComposerTopic();
   const composerEmailOn = isEdit ? false : await findComposerEmailOn();
   // Video links captured from the composer seed the checkbox link rows.
   const openVideoLinks = isEdit ? [] : (captureComposerMediaUrls(composerGif).videoLinks || []);
@@ -1123,7 +1124,7 @@ async function openScheduleDialog(post = null, prefillText = null) {
       <div class="skmw-sched-left">
         <div class="skmw-s-toprow">
           <div class="col1"><label>Title</label><input type="text" id="skmw-s-title" value="${escapeHtml(schedTitle)}" placeholder="Post title"></div>
-          <div class="col2"><label>Topic</label><input type="text" id="skmw-s-topic" list="skmw-topic-options" value="${escapeHtml(composerTopic)}" placeholder="(group default)"><datalist id="skmw-topic-options">${composerTopic ? `<option value="${escapeHtml(composerTopic)}">` : ''}</datalist></div>
+          <div class="col2"><label for="skmw-s-topic">Topic</label><select id="skmw-s-topic"></select></div>
         </div>
         <label style="margin-top:14px;">Post content</label><textarea id="skmw-s-content" placeholder="Write your post...">${escapeHtml(content)}</textarea>
       </div>
@@ -1155,41 +1156,15 @@ async function openScheduleDialog(post = null, prefillText = null) {
   `);
   overlay.appendChild(modal);
   document.body.appendChild(overlay);
+  populateTopics(modal.querySelector('#skmw-s-topic'), post?.community_slug || slug, composerTopic);
   makeDraggable(modal, 'skmw_pos_sched', '.skmw-modal');
-  let postCreated = false;
-  const close = (success = false) => {
+  const close = () => {
     overlay.remove();
     dialogOpen = false;
-    
-    // If dialog was cancelled (not saved), restore the composer text
-    if (!success && !isEdit) {
-      const communityKey = location.href;
-      const savedTitle = localStorage.getItem('skmw_saved_title_' + communityKey) || '';
-      const savedBody = localStorage.getItem('skmw_saved_body_' + communityKey) || '';
-      
-      if (savedTitle || savedBody) {
-        setTimeout(() => {
-          const titleInput = findTitleInput();
-          const editor = findEditor();
-          if (titleInput && savedTitle) {
-            setInput(titleInput, savedTitle);
-          }
-          if (editor && savedBody) {
-            typeInto(editor, savedBody);
-          }
-        }, 100);
-      }
-    }
-    
-    // If post was created, clear saved text
-    if (success) {
-      const communityKey = location.href;
-      localStorage.removeItem('skmw_saved_title_' + communityKey);
-      localStorage.removeItem('skmw_saved_body_' + communityKey);
-    }
+    // The composer stays open underneath. Re-inserting on cancel duplicates the body.
   };
-  overlay.addEventListener('click', (e) => { if (e.target === overlay) close(false); });
-  document.getElementById('skmw-s-cancel').addEventListener('click', () => close(false));
+  overlay.addEventListener('click', (e) => { if (e.target === overlay) close(); });
+  document.getElementById('skmw-s-cancel').addEventListener('click', () => close());
   if (isEdit) setTimeout(() => document.getElementById('skmw-s-content')?.focus(), 60);
 
 
@@ -1300,14 +1275,14 @@ async function openScheduleDialog(post = null, prefillText = null) {
       }
       // Publishes into the community the post was written in; the server
       // re-checks access via the stored JWT at publish time.
-      const body = { content: finalContent, title: titleVal, scheduled_for: chosen.toISOString(), community_slug: slug, community_url: location.href, category: (document.getElementById('skmw-s-topic')?.value || '').trim(), gif_search: gifSearch, media_url: gifUrl, media_urls: mediaUrls.length ? mediaUrls : null, email_members: emailMembers, language: (navigator.language || 'en').split('-')[0].toLowerCase() };
+      const body = { content: finalContent, title: titleVal, scheduled_for: chosen.toISOString(), community_slug: slug, community_url: location.href, category: topicName(document.getElementById('skmw-s-topic').value), gif_search: gifSearch, media_url: gifUrl, media_urls: mediaUrls.length ? mediaUrls : null, email_members: emailMembers, language: (navigator.language || 'en').split('-')[0].toLowerCase() };
       if (isEdit && post?.id) {
         // PUT must NOT send language: absent field → exclude_unset → stored lang preserved
         const { language: _langOmitted, ...putBody } = body;
         await apiRequest('/scheduled-posts', { method: 'PUT', body: { ...putBody, id: post.id } });
       }
       else await apiRequest('/scheduled-posts', { method: 'POST', body });
-      close(true);
+      close();
       toast(isEdit ? '✅ Post updated' : '✅ Post scheduled');
       refreshCalendar();
       // Close Skool composer after scheduling (not for edits)
@@ -1454,20 +1429,84 @@ function findComposerGif() {
   return null;
 }
 
-// Current topic of the open composer: the unlabeled button right before
-// Cancel in the composer footer (order: … [topic] [Cancel] [Post];
-// user-supplied DOM ground truth 2026-10-25). Empty string when not found.
+function topicName(value) {
+  const name = (value || '').trim();
+  return /^(select a category|\(group default\)|group default)$/i.test(name) ? '' : name;
+}
+
+// Skool places the category button before Cancel in the composer footer.
 function findComposerTopic() {
-  const vis = (n) => { const r = n.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
-  const btns = [...document.querySelectorAll('button')].filter(vis);
-  const ci = btns.findIndex((b) => (b.textContent || '').trim() === 'Cancel');
-  if (ci < 0) return '';
-  for (let i = ci - 1; i >= 0; i--) {
-    const b = btns[i];
-    const t = (b.textContent || '').trim();
-    if (t && !b.getAttribute('aria-label') && t !== 'Post' && t.length < 40) return t;
+  const schedule = document.querySelector('.skmw-schedule-compose');
+  const footer = schedule?.parentElement;
+  const cancel = schedule?.previousElementSibling;
+  if (!footer || !cancel) return '';
+  const buttons = [...footer.parentElement.querySelectorAll('button')];
+  const topic = buttons.slice(0, buttons.indexOf(cancel)).reverse()
+    .find(b => b.getClientRects().length && b.textContent.trim() && !b.getAttribute('aria-label'));
+  return topicName(topic?.textContent);
+}
+
+function pageGroup(doc, slug) {
+  try {
+    const props = JSON.parse(doc.getElementById('__NEXT_DATA__').textContent).props.pageProps;
+    const group = props.currentGroup;
+    if (group?.name !== slug) return null;
+    return { id: group.id, labels: group.labels?.length ? group.labels : props.labels };
+  } catch (_) { return null; }
+}
+
+async function loadTopics(slug) {
+  // SPA navigation can leave the original group's data in the document.
+  let group = pageGroup(document, slug);
+  const options = { credentials: 'include', signal: AbortSignal.timeout(8000) };
+  if (!group) {
+    if (!/^[\w-]+$/.test(slug)) throw new Error('Invalid community');
+    const page = await fetch('/' + slug, options);
+    if (!page.ok) throw new Error('Community unavailable');
+    group = pageGroup(new DOMParser().parseFromString(await page.text(), 'text/html'), slug);
   }
-  return '';
+  if (!group) throw new Error('Community unavailable');
+  let labels = group.labels;
+  if (!labels?.length && group.id) {
+    const response = await fetch('https://api2.skool.com/groups/' + encodeURIComponent(group.id) + '/labels', options);
+    if (!response.ok) throw new Error('Categories unavailable');
+    const data = await response.json();
+    labels = data.labels || data;
+  }
+  const names = labels.map(l => topicName(l.metadata?.displayName || l.metadata?.display_name ||
+    l.displayName || l.display_name || l.name)).filter(Boolean);
+  return [...new Set(names)];
+}
+
+async function populateTopics(select, slug, current) {
+  const selected = topicName(current);
+  select.add(new Option('Loading categories…', ''));
+  if (selected) select.add(new Option(selected, selected, true, true));
+  select.disabled = true;
+  try {
+    const names = await loadTopics(slug);
+    if (!select.isConnected) return;
+    if (selected && !names.includes(selected)) names.unshift(selected);
+    select.replaceChildren(new Option(names.length ? 'Select a category' : 'Group default', ''));
+    for (const name of names) select.add(new Option(name, name));
+    select.value = selected;
+    select.disabled = false;
+  } catch (_) {
+    // Keep the post editable during a network failure.
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.id = select.id;
+    input.value = selected;
+    input.placeholder = 'Enter category';
+    const retry = el('<button type="button" class="skmw-addlink">Retry loading categories</button>');
+    retry.onclick = () => {
+      input.replaceWith(select);
+      retry.remove();
+      select.replaceChildren();
+      populateTopics(select, slug, input.value);
+    };
+    select.replaceWith(input, retry);
+  }
 }
 
 // Composer's "send email to all members" lives in the caret menu of the
@@ -1628,11 +1667,20 @@ function captureComposerMediaUrls(excludeUrl) {
 // CALENDAR POPOVER (MVP: list with tabs)
 // ---------------------------------------------------------------------------
 let calState = { posts: [], tab: 'upcoming', statusById: {} };
+// Only track sends initiated in this tab. The server owns the final status.
+const queuedNow = new Set();
 async function loadScheduled() {
   if (_contextLost) return; // extension was reloaded — stop polling silently
   try {
     const data = await apiRequest('/scheduled-posts');
     calState.posts = (data.result || data.posts || []).filter(Boolean);
+    for (const id of queuedNow) {
+      const row = calState.posts.find(p => p.id === id);
+      if (row?.status !== 'pending' || Date.parse(row.scheduled_for) > Date.now() + 60000) {
+        queuedNow.delete(id);
+        if (row?.status === 'failed') toast('Post failed. Check the Failed tab.');
+      }
+    }
     // Detect pending → published transitions (notify once per post; first
     // load after page open stays silent — no baseline to compare against)
     const prev = calState.statusById || {};
@@ -1648,6 +1696,7 @@ async function loadScheduled() {
     else if (!_contextLost) console.warn('[skmw] load scheduled failed:', e.message);
   }
   updateBadge();
+  if (document.querySelector('.skmw-pop:not(.editing) #skmw-list')) renderList();
   // Auto-clean Sent rows older than 7 days when the user enabled 🧹
   try { chrome.storage.local.get(['skmw_autoclean'], (r) => { if (r && r.skmw_autoclean) autoCleanSent(false); }); } catch (_) {}
 }
@@ -1811,17 +1860,18 @@ function renderList() {
   list.innerHTML = items.map((p) => {
     const d = new Date(p.scheduled_for);
     const st = p.status || 'pending';
-    const cls = st === 'published' ? 'skmw-published' : st === 'failed' ? 'skmw-failed' : (d.getTime() < now ? 'skmw-failed' : 'skmw-pending');
-    const label = st === 'published' ? 'Sent' : st === 'failed' ? 'Failed' : (d.getTime() < now ? 'Overdue' : 'Pending');
+    const queued = st === 'pending' && queuedNow.has(p.id);
+    const cls = queued ? 'skmw-pending' : st === 'published' ? 'skmw-published' : st === 'failed' ? 'skmw-failed' : (d.getTime() < now ? 'skmw-failed' : 'skmw-pending');
+    const label = queued ? 'Queued' : st === 'published' ? 'Sent' : st === 'failed' ? 'Failed' : (d.getTime() < now ? 'Overdue' : 'Pending');
     const grp = p.community_slug
       ? `<div class="skmw-grp"><span class="skmw-grp-ic">${escapeHtml(p.community_slug.slice(0, 1))}</span><a href="${escapeHtml(p.community_url || ('https://www.skool.com/' + p.community_slug))}" target="_blank" rel="noopener" title="Open community">${escapeHtml(p.community_slug)}</a></div>`
       : '';
-    const cd = st === 'pending' ? `<span class="skmw-cd" data-ts="${d.getTime()}"></span>` : '';
-    const x = `<button class="skmw-x" data-id="${p.id}" title="Delete from list">✕</button>`;
+    const cd = st === 'pending' && !queued ? `<span class="skmw-cd" data-ts="${d.getTime()}"></span>` : '';
+    const x = queued ? '' : `<button class="skmw-x" data-id="${p.id}" title="Delete from list">✕</button>`;
     const openUrl = st === 'published' ? ` data-url="${escapeHtml(p.published_url || p.community_url || '')}"` : '';
     return `<div class="skmw-item" data-id="${p.id}"${openUrl}>
       <div class="t">${d.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })} <span class="skmw-pill ${cls}">${label}</span> ${cd} ${grp} ${x}</div>
-      <div class="c">${(p.content || '').slice(0, 160) || '(empty)'}</div>
+      <div class="c">${p.title ? '<strong>' + escapeHtml(p.title) + '</strong><br>' : ''}${escapeHtml((p.content || '').slice(0, 160) || '(empty)')}</div>
     </div>`;
   }).join('');
 
@@ -1857,6 +1907,7 @@ function renderList() {
       const post = calState.posts.find((p) => String(p.id) === node.dataset.id);
       if (!post) return;
       const st = post.status || 'pending';
+      if (queuedNow.has(post.id)) { toast('Already queued for publishing.'); return; }
       if (st === 'pending') { renderEditForm(post, list); return; }
       if (st === 'published') {
         const url = post.published_url || post.community_url;
@@ -1905,11 +1956,12 @@ function renderEditForm(post, container) {
     </div>
     <div class="skmw-s-toprow">
       <div class="col1"><label>Title</label><input type="text" id="skmw-e-title" value="${escapeHtml(title)}" placeholder="Post title"></div>
-      <div class="col2"><label>Topic</label><input type="text" id="skmw-e-topic" list="skmw-e-topic-options" value="${escapeHtml(post.category || '')}" placeholder="(group default)"><datalist id="skmw-e-topic-options">${post.category ? `<option value="${escapeHtml(post.category)}">` : ''}</datalist></div>
+      <div class="col2"><label for="skmw-e-topic">Topic</label><select id="skmw-e-topic"></select></div>
     </div>
     <label style="margin-top:14px;">Post content</label>
     <textarea id="skmw-e-content" placeholder="Write your post...">${escapeHtml(bodyContent)}</textarea>
     ${(() => { const hasGif = !!(post.media_url || gifOn); return hasGif ? `<label class="skmw-row" style="cursor:pointer;text-transform:none;font-weight:600;"><input type="checkbox" id="skmw-e-gif" style="margin:0;" checked> 🎬 GIF ✓</label>` : ''; })()}
+    <label class="skmw-row"><input type="checkbox" id="skmw-e-email" ${post.email_members ? 'checked' : ''}> Send email to all members</label>
     <div id="skmw-e-accdoc"></div>
     <label style="margin-top:14px;">Publish at</label>
     <div id="skmw-e-cal"></div>
@@ -1921,10 +1973,12 @@ function renderEditForm(post, container) {
       <button class="skmw-btn skmw-btn-ghost" id="skmw-e-cancel">Cancel</button>
       <button class="skmw-btn skmw-btn-ghost" id="skmw-e-delete" style="border-color:#dc2626;color:#dc2626;">🗑 Delete</button>
       <button class="skmw-btn skmw-btn-pink" id="skmw-e-save">Update</button>
+      <button type="button" class="skmw-btn" id="skmw-e-now">Send now</button>
     </div>
     <div class="skmw-err" id="skmw-e-err"></div>
   `;
 
+  populateTopics(container.querySelector('#skmw-e-topic'), post.community_slug || getSlug(), post.category);
   const $past = document.getElementById('skmw-e-past');
 
   function syncFromChosen() {
@@ -1958,15 +2012,28 @@ function renderEditForm(post, container) {
   const showErr = (msg) => { const e = document.getElementById('skmw-e-err'); e.textContent = msg; e.style.display = 'block'; };
   const hideErr = () => { document.getElementById('skmw-e-err').style.display = 'none'; };
 
-  document.getElementById('skmw-e-save').addEventListener('click', async () => {
-    console.log('[skmw] popup update clicked', { id: post.id, chosen: chosen.toISOString() });
+  const updateBtn = container.querySelector('#skmw-e-save');
+  const nowBtn = container.querySelector('#skmw-e-now');
+  const actions = container.querySelectorAll('.skmw-edit-actions button, #skmw-edit-back');
+  updateBtn.addEventListener('click', () => save(false));
+  nowBtn.addEventListener('click', () => save(true));
+
+  async function save(sendNow) {
+    if (updateBtn.disabled) return;
     const finalContent = document.getElementById('skmw-e-content').value.trim();
     if (!finalContent) return showErr('Post content is empty.');
     const titleVal = document.getElementById('skmw-e-title').value.trim();
     if (!titleVal) return showErr('Post title is empty.');
-    if (chosen.getTime() < Date.now()) return showErr('Pick a time in the future.');
-    const btn = document.getElementById('skmw-e-save');
-    btn.disabled = true; btn.textContent = '⏳ Saving...';
+    if (!sendNow && chosen.getTime() < Date.now()) return showErr('Pick a time in the future.');
+    const email = document.getElementById('skmw-e-email');
+    if (sendNow) {
+      const destination = post.community_slug ? ' in ' + post.community_slug : '';
+      const mail = email.checked ? ' This will also email all members.' : '';
+      if (!confirm('Publish “' + titleVal + '”' + destination + ' now instead of at the scheduled time?' + mail)) return;
+    }
+    const btn = sendNow ? nowBtn : updateBtn;
+    actions.forEach(action => { action.disabled = true; });
+    btn.textContent = sendNow ? 'Queuing…' : 'Saving…';
     hideErr();
     try {
       // GIF checkbox: checked → keep the stored media_url + term; unchecked →
@@ -1978,22 +2045,37 @@ function renderEditForm(post, container) {
         .filter((r) => r.querySelector('input[type="checkbox"]').checked)
         .map((r) => (r.querySelector('input[type="text"]').value || '').trim())
         .filter((v) => /^https?:\/\//i.test(v));
-      let emailMembers = !!document.getElementById('skmw-e-email')?.checked;
-      if (emailMembers && !confirm('Also email this post to ALL members?')) {
+      let emailMembers = email.checked;
+      if (!sendNow && emailMembers && !confirm('Also email this post to ALL members?')) {
         emailMembers = false;
         const $em = document.getElementById('skmw-e-email');
         if ($em) $em.checked = false;
       }
-      const body = { content: finalContent, title: titleVal, scheduled_for: chosen.toISOString(), category: (document.getElementById('skmw-e-topic')?.value || '').trim(), media_url: gifChecked ? (post.media_url || '') : '', gif_search: gifChecked && gifOn ? (post.gif_search || null) : '', media_urls: linkRows, email_members: emailMembers };
-      await apiRequest('/scheduled-posts', { method: 'PUT', body: { ...body, id: post.id } });
-      toast('✅ Post updated');
+      const body = { content: finalContent, title: titleVal, scheduled_for: chosen.toISOString(), category: topicName(document.getElementById('skmw-e-topic').value), media_url: gifChecked ? (post.media_url || '') : '', gif_search: gifChecked && gifOn ? (post.gif_search || null) : '', media_urls: linkRows, email_members: emailMembers };
+      if (sendNow) {
+        // The worker can pick a pending row up 60 seconds before its time.
+        // Never create a second post or requeue a stale failed/published row.
+        const data = await apiRequest('/scheduled-posts');
+        const current = (data.result || data.posts || []).find(p => p.id === post.id);
+        if (current?.status !== 'pending') throw new Error('This post is no longer pending. Reopen the list to check its status.');
+        if (Date.parse(current.scheduled_for) <= Date.now() + 60000) {
+          throw new Error('This post is already due and may be publishing. No changes were made.');
+        }
+        body.scheduled_for = new Date().toISOString();
+      }
+      const result = await apiRequest('/scheduled-posts', { method: 'PUT', body: { ...body, id: post.id } });
+      if (sendNow && result?.result?.status === 'pending') queuedNow.add(post.id);
+      toast(sendNow ? 'Queued for publishing. Check Sent for confirmation.' : '✅ Post updated');
       await loadScheduled();
-      renderList();
+      if (btn.isConnected) renderList();
     } catch (e) {
-      showErr(e.message || 'Failed to update post');
-      btn.disabled = false; btn.textContent = 'Update';
+      const message = e.message || 'Failed to update post';
+      if (btn.isConnected) showErr(message);
+      else toast(message);
+      actions.forEach(action => { action.disabled = false; });
+      btn.textContent = sendNow ? 'Send now' : 'Update';
     }
-  });
+  }
 
   document.getElementById('skmw-e-delete').addEventListener('click', async () => {
     if (!confirm('Delete this scheduled post?')) return;
@@ -2025,7 +2107,7 @@ async function init() {
   setTimeout(() => { injectButtons(); injectScheduleInComposer(); }, 1500);
   await loadScheduled();
   setInterval(loadScheduled, 120000);
-  console.log('✨ [Skool Magic Writer] loaded — v1.1.42');
+  console.log('✨ [Skool Magic Writer] loaded — v1.1.45');
 }
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
 else init();
