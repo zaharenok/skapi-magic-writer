@@ -1139,6 +1139,7 @@ async function openScheduleDialog(post = null, draft = null) {
           <div class="skmw-when-right">
             ${(composerGif || lastGifTerm) ? `<label class="skmw-row" style="cursor:pointer;text-transform:none;font-weight:600;"><input type="checkbox" id="skmw-s-gif" style="margin:0;" checked> 🎬 GIF</label>` : ''}
             <label class="skmw-row" style="cursor:pointer;text-transform:none;font-weight:600;"><input type="checkbox" id="skmw-s-email" style="margin:0;"${composerEmailOn ? ' checked' : ''}> 📧 Send email to all members</label>
+            <label class="skmw-row"><input type="checkbox" id="skmw-s-pin"${post?.pin_on_publish ? ' checked' : ''}> Pin to feed after publishing</label>
             <label class="skmw-row" style="cursor:pointer;text-transform:none;font-weight:600;"><input type="checkbox" id="skmw-s-ntf" style="margin:0;"> 🔔 Notify when it goes out</label>
           </div>
         </div>
@@ -1275,7 +1276,7 @@ async function openScheduleDialog(post = null, draft = null) {
       }
       // Publishes into the community the post was written in; the server
       // re-checks access via the stored JWT at publish time.
-      const body = { content: finalContent, title: titleVal, scheduled_for: chosen.toISOString(), community_slug: slug, community_url: location.href, category: topicName(document.getElementById('skmw-s-topic').value), gif_search: gifSearch, media_url: gifUrl, media_urls: mediaUrls.length ? mediaUrls : null, email_members: emailMembers, language: (navigator.language || 'en').split('-')[0].toLowerCase() };
+      const body = { content: finalContent, title: titleVal, scheduled_for: chosen.toISOString(), community_slug: slug, community_url: location.href, category: topicName(document.getElementById('skmw-s-topic').value), gif_search: gifSearch, media_url: gifUrl, media_urls: mediaUrls.length ? mediaUrls : null, email_members: emailMembers, pin_on_publish: document.getElementById('skmw-s-pin').checked, language: (navigator.language || 'en').split('-')[0].toLowerCase() };
       if (isEdit && post?.id) {
         // PUT must NOT send language: absent field → exclude_unset → stored lang preserved
         const { language: _langOmitted, ...putBody } = body;
@@ -1863,6 +1864,12 @@ function renderList() {
     const queued = st === 'pending' && queuedNow.has(p.id);
     const cls = queued ? 'skmw-pending' : st === 'published' ? 'skmw-published' : st === 'failed' ? 'skmw-failed' : (d.getTime() < now ? 'skmw-failed' : 'skmw-pending');
     const label = queued ? 'Queued' : st === 'published' ? 'Sent' : st === 'failed' ? 'Failed' : (d.getTime() < now ? 'Overdue' : 'Pending');
+    const pinLabel = st === 'published'
+      ? { pinned: 'Pinned', failed: 'Pin failed', pending: 'Pin unconfirmed' }[p.pin_status]
+      : p.pin_on_publish && st === 'pending' ? 'Pin on publish' : '';
+    const pinBadge = pinLabel
+      ? `<span class="skmw-pill ${p.pin_status === 'failed' ? 'skmw-failed' : 'skmw-pending'}">${pinLabel}</span>`
+      : '';
     const grp = p.community_slug
       ? `<div class="skmw-grp"><span class="skmw-grp-ic">${escapeHtml(p.community_slug.slice(0, 1))}</span><a href="${escapeHtml(p.community_url || ('https://www.skool.com/' + p.community_slug))}" target="_blank" rel="noopener" title="Open community">${escapeHtml(p.community_slug)}</a></div>`
       : '';
@@ -1870,7 +1877,7 @@ function renderList() {
     const x = queued ? '' : `<button class="skmw-x" data-id="${p.id}" title="Delete from list">✕</button>`;
     const openUrl = st === 'published' ? ` data-url="${escapeHtml(p.published_url || p.community_url || '')}"` : '';
     return `<div class="skmw-item" data-id="${p.id}"${openUrl}>
-      <div class="t">${d.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })} <span class="skmw-pill ${cls}">${label}</span> ${cd} ${grp} ${x}</div>
+      <div class="t">${d.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })} <span class="skmw-pill ${cls}">${label}</span> ${pinBadge} ${cd} ${grp} ${x}</div>
       <div class="c">${p.title ? '<strong>' + escapeHtml(p.title) + '</strong><br>' : ''}${escapeHtml((p.content || '').slice(0, 160) || '(empty)')}</div>
     </div>`;
   }).join('');
@@ -1962,6 +1969,7 @@ function renderEditForm(post, container) {
     <textarea id="skmw-e-content" placeholder="Write your post...">${escapeHtml(bodyContent)}</textarea>
     ${(() => { const hasGif = !!(post.media_url || gifOn); return hasGif ? `<label class="skmw-row" style="cursor:pointer;text-transform:none;font-weight:600;"><input type="checkbox" id="skmw-e-gif" style="margin:0;" checked> 🎬 GIF ✓</label>` : ''; })()}
     <label class="skmw-row"><input type="checkbox" id="skmw-e-email" ${post.email_members ? 'checked' : ''}> Send email to all members</label>
+    <label class="skmw-row"><input type="checkbox" id="skmw-e-pin" ${post.pin_on_publish ? 'checked' : ''}> Pin to feed after publishing</label>
     <div id="skmw-e-accdoc"></div>
     <label style="margin-top:14px;">Publish at</label>
     <div id="skmw-e-cal"></div>
@@ -2051,7 +2059,7 @@ function renderEditForm(post, container) {
         const $em = document.getElementById('skmw-e-email');
         if ($em) $em.checked = false;
       }
-      const body = { content: finalContent, title: titleVal, scheduled_for: chosen.toISOString(), category: topicName(document.getElementById('skmw-e-topic').value), media_url: gifChecked ? (post.media_url || '') : '', gif_search: gifChecked && gifOn ? (post.gif_search || null) : '', media_urls: linkRows, email_members: emailMembers };
+      const body = { content: finalContent, title: titleVal, scheduled_for: chosen.toISOString(), category: topicName(document.getElementById('skmw-e-topic').value), media_url: gifChecked ? (post.media_url || '') : '', gif_search: gifChecked && gifOn ? (post.gif_search || null) : '', media_urls: linkRows, email_members: emailMembers, pin_on_publish: document.getElementById('skmw-e-pin').checked };
       if (sendNow) {
         // The worker can pick a pending row up 60 seconds before its time.
         // Never create a second post or requeue a stale failed/published row.
