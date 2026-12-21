@@ -1140,6 +1140,7 @@ async function openScheduleDialog(post = null, draft = null) {
             ${(composerGif || lastGifTerm) ? `<label class="skmw-row" style="cursor:pointer;text-transform:none;font-weight:600;"><input type="checkbox" id="skmw-s-gif" style="margin:0;" checked> 🎬 GIF</label>` : ''}
             <label class="skmw-row" style="cursor:pointer;text-transform:none;font-weight:600;"><input type="checkbox" id="skmw-s-email" style="margin:0;"${composerEmailOn ? ' checked' : ''}> 📧 Send email to all members</label>
             <label class="skmw-row"><input type="checkbox" id="skmw-s-pin"${post?.pin_on_publish ? ' checked' : ''}> Pin to feed after publishing</label>
+            <label class="skmw-row"><input type="checkbox" id="skmw-s-replace-pin" ${post?.replace_bottom_pin ? 'checked' : ''}> Replace the bottom pin if all three slots are full</label>
             <label class="skmw-row" style="cursor:pointer;text-transform:none;font-weight:600;"><input type="checkbox" id="skmw-s-ntf" style="margin:0;"> 🔔 Notify when it goes out</label>
           </div>
         </div>
@@ -1276,7 +1277,7 @@ async function openScheduleDialog(post = null, draft = null) {
       }
       // Publishes into the community the post was written in; the server
       // re-checks access via the stored JWT at publish time.
-      const body = { content: finalContent, title: titleVal, scheduled_for: chosen.toISOString(), community_slug: slug, community_url: location.href, category: topicName(document.getElementById('skmw-s-topic').value), gif_search: gifSearch, media_url: gifUrl, media_urls: mediaUrls.length ? mediaUrls : null, email_members: emailMembers, pin_on_publish: document.getElementById('skmw-s-pin').checked, language: (navigator.language || 'en').split('-')[0].toLowerCase() };
+      const body = { content: finalContent, title: titleVal, scheduled_for: chosen.toISOString(), community_slug: slug, community_url: location.href, category: topicName(document.getElementById('skmw-s-topic').value), gif_search: gifSearch, media_url: gifUrl, media_urls: mediaUrls.length ? mediaUrls : null, email_members: emailMembers, pin_on_publish: document.getElementById('skmw-s-pin').checked, replace_bottom_pin: document.getElementById('skmw-s-replace-pin').checked, language: (navigator.language || 'en').split('-')[0].toLowerCase() };
       if (isEdit && post?.id) {
         // PUT must NOT send language: absent field → exclude_unset → stored lang preserved
         const { language: _langOmitted, ...putBody } = body;
@@ -1970,6 +1971,7 @@ function renderEditForm(post, container) {
     ${(() => { const hasGif = !!(post.media_url || gifOn); return hasGif ? `<label class="skmw-row" style="cursor:pointer;text-transform:none;font-weight:600;"><input type="checkbox" id="skmw-e-gif" style="margin:0;" checked> 🎬 GIF ✓</label>` : ''; })()}
     <label class="skmw-row"><input type="checkbox" id="skmw-e-email" ${post.email_members ? 'checked' : ''}> Send email to all members</label>
     <label class="skmw-row"><input type="checkbox" id="skmw-e-pin" ${post.pin_on_publish ? 'checked' : ''}> Pin to feed after publishing</label>
+    <label class="skmw-row"><input type="checkbox" id="skmw-e-replace-pin" ${post?.replace_bottom_pin ? 'checked' : ''}> Replace the bottom pin if all three slots are full</label>
     <div id="skmw-e-accdoc"></div>
     <label style="margin-top:14px;">Publish at</label>
     <div id="skmw-e-cal"></div>
@@ -2059,7 +2061,7 @@ function renderEditForm(post, container) {
         const $em = document.getElementById('skmw-e-email');
         if ($em) $em.checked = false;
       }
-      const body = { content: finalContent, title: titleVal, scheduled_for: chosen.toISOString(), category: topicName(document.getElementById('skmw-e-topic').value), media_url: gifChecked ? (post.media_url || '') : '', gif_search: gifChecked && gifOn ? (post.gif_search || null) : '', media_urls: linkRows, email_members: emailMembers, pin_on_publish: document.getElementById('skmw-e-pin').checked };
+      const body = { content: finalContent, title: titleVal, scheduled_for: chosen.toISOString(), category: topicName(document.getElementById('skmw-e-topic').value), media_url: gifChecked ? (post.media_url || '') : '', gif_search: gifChecked && gifOn ? (post.gif_search || null) : '', media_urls: linkRows, email_members: emailMembers, pin_on_publish: document.getElementById('skmw-e-pin').checked, replace_bottom_pin: document.getElementById('skmw-e-replace-pin').checked };
       if (sendNow) {
         // The worker can pick a pending row up 60 seconds before its time.
         // Never create a second post or requeue a stale failed/published row.
