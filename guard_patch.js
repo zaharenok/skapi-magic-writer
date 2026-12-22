@@ -1,5 +1,5 @@
 /**
- * Skool Magic Writer — main-world confirm guard (v1.1.42)
+ * Skool Magic Writer — main-world confirm guard
  *
  * Content scripts run in an isolated world: overriding window.confirm there
  * NEVER intercepts Skool's own calls. Repro 2026-11-06: scheduling a post
@@ -8,9 +8,7 @@
  * finishing?" — the isolated-world patch in closeComposer and the DOM-modal
  * discard watcher both miss it, so the dialog blocks the user mid-schedule.
  *
- * This file ships as a web_accessible_resource and is injected as
- * <script src="chrome-extension://.../guard_patch.js"> by content.js, which
- * executes it in the MAIN world.
+ * Chrome runs this packaged content script in the MAIN world via manifest.json.
  *
  * Scope is deliberately narrow: only the composer discard prompt is
  * auto-accepted (same product semantics as the DOM discard watcher — the

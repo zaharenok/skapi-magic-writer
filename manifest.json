@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "__MSG_extName__",
-  "version": "1.1.46",
+  "version": "1.1.48",
   "default_locale": "en",
   "description": "__MSG_extDesc__",
   "permissions": [
@@ -36,6 +36,16 @@
         "https://*.skool.com/*"
       ],
       "js": [
+        "guard_patch.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://*.skool.com/*"
+      ],
+      "js": [
         "content.js"
       ],
       "run_at": "document_idle"
@@ -44,8 +54,7 @@
   "web_accessible_resources": [
     {
       "resources": [
-        "pencil_sound.wav",
-        "guard_patch.js"
+        "pencil_sound.wav"
       ],
       "matches": [
         "https://*.skool.com/*"

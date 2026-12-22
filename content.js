@@ -62,7 +62,7 @@ async function closeComposer() {
   // Skool shows a confirmation modal when closing a composer. We clear the
   // composer first, intercept window.confirm (best-effort: content scripts
   // live in an isolated world — Skool's page calls its OWN confirm in the
-  // main world; injectConfirmGuardPatch() covers that case), and auto-click
+  // main world; the packaged main-world guard covers that case), and auto-click
   // the modal's accept button if Skool shows a custom confirmation dialog.
   const originalConfirm = window.confirm;
   window.confirm = () => true;
@@ -498,28 +498,6 @@ function startDiscardWatcher() {
   obs.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class'] });
 }
 
-// Main-world confirm guard: overriding window.confirm in THIS isolated
-// world (closeComposer) never intercepts Skool's own calls. Repro
-// 2026-11-06: scheduling a post closes the composer and Skool fires the
-// NATIVE confirm "You haven't finished your post yet. Do you want to leave
-// without finishing?" — neither the DOM discard watcher nor the
-// isolated-world patch can see it, so the dialog blocked the user
-// mid-schedule. Inject guard_patch.js (web_accessible_resource) as
-// <script src>: it runs in the MAIN world and auto-accepts ONLY that
-// composer prompt; every other confirm passes through untouched.
-function injectConfirmGuardPatch() {
-  window.addEventListener('skmw:confirm-guard', () => toast('🗑 Draft discarded'));
-  try {
-    const s = document.createElement('script');
-    s.src = chrome.runtime.getURL('guard_patch.js');
-    s.addEventListener('load', () => s.remove());
-    (document.head || document.documentElement).appendChild(s);
-    console.log('[skmw] main-world confirm guard injected');
-  } catch (e) {
-    console.warn('[skmw] confirm guard injection failed:', e);
-  }
-}
-
 function toast(msg) {
   const t = el(`<div class="skmw-toast">${escapeHtml(msg)}</div>`);
   document.body.appendChild(t);
@@ -816,15 +794,15 @@ async function openMagicDialog() {
     const badge = document.getElementById('skmw-trial');
     if (!badge || !acc) return;
     if (acc.state === 'trial') {
-      badge.innerHTML = `🆓 Trial: ${acc.posts_used ?? 0}/${acc.posts_limit ?? 5} posts`;
+      badge.textContent = `🆓 Trial: ${acc.posts_used ?? 0}/${acc.posts_limit ?? 5} posts`;
       badge.style.display = 'block';
     } else if (acc.state === 'trial_expired') {
       const url = joinUrl(acc.subscribe_url);
-      badge.innerHTML = `🔒 Trial over — subscribe to keep creating · <a href="${url}" target="_blank" rel="noopener" style="color:#DB2777;text-decoration:underline;font-weight:600">Join the community</a>`;
+      badge.innerHTML = `🔒 Trial over — subscribe to keep creating · <a href="${escapeHtml(url)}" target="_blank" rel="noopener" style="color:#DB2777;text-decoration:underline;font-weight:600">Join the community</a>`;
       badge.style.display = 'block';
     } else if (acc.state === 'watermark') {
       const url = joinUrl(acc.subscribe_url);
-      badge.innerHTML = `💧 Watermark mode ${acc.posts_used ?? '?'}/${acc.posts_limit ?? 10} — posts will include a promo note · <a href="${url}" target="_blank" rel="noopener" style="color:#DB2777;text-decoration:underline;font-weight:600">Join to remove</a>`;
+      badge.innerHTML = `💧 Watermark mode ${escapeHtml(acc.posts_used ?? '?')}/${escapeHtml(acc.posts_limit ?? 10)} — posts will include a promo note · <a href="${escapeHtml(url)}" target="_blank" rel="noopener" style="color:#DB2777;text-decoration:underline;font-weight:600">Join to remove</a>`;
       badge.style.display = 'block';
     } else if (acc.state === 'subscribed') {
       badge.innerHTML = '⭐ Full access';
@@ -1325,7 +1303,7 @@ function toDtLocal(d) { const p = (n) => String(n).padStart(2, '0'); return `${d
 function atToday(h, m) { const d = new Date(); d.setHours(h, m, 0, 0); if (d < new Date()) d.setDate(d.getDate() + 1); return d; }
 function atDayOffset(days, h, m) { const d = new Date(); d.setDate(d.getDate() + days); d.setHours(h, m, 0, 0); return d; }
 function nearestMin(m) { return [0, 15, 30, 45].reduce((b, x) => Math.abs(x - m) < Math.abs(b - m) ? x : b, 0); }
-function escapeHtml(s) { return (s || '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+function escapeHtml(s) { return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
 function fmtCd(ms) { const m = Math.floor(ms / 60000); const h = Math.floor(m / 60); return h > 0 ? `${h}h ${m % 60}m` : `${m}m`; }
 // Notification setting: default ON (undefined → enabled)
 function notifyEnabled(cb) {
@@ -1363,10 +1341,22 @@ function notifyPublished(post) {
   try { chrome.runtime.sendMessage({ type: 'SKMW_NOTIFY', title: chrome.i18n.getMessage('extName') || 'Skool Magic Writer', message: `Post published: ${what}` }, () => void chrome.runtime.lastError); } catch (_) {}
   ding();
 }
+function skoolUrl(value) {
+  try {
+    const url = new URL(value);
+    if (url.protocol === 'https:' && !url.username && !url.password
+        && (url.hostname === 'skool.com' || url.hostname.endsWith('.skool.com'))) return url.href;
+  } catch (_) {}
+  return '';
+}
+
 function joinUrl(prefer) {
-  // Ссылка «вступить в сообщество» — всегда ведёт на /about (там оплата).
-  const u = prefer || window.__skmwSubUrl || 'https://www.skool.com/skoolmagicwriter/about';
-  return /\/about\/?$/i.test(u) ? u : u.replace(/\/+$/, '') + '/about';
+  const url = new URL(skoolUrl(prefer) || skoolUrl(window.__skmwSubUrl)
+    || 'https://www.skool.com/skoolmagicwriter/about');
+  if (!/\/about\/?$/i.test(url.pathname)) {
+    url.pathname = url.pathname.replace(/\/+$/, '') + '/about';
+  }
+  return url.href;
 }
 
 // Warning note in schedule/edit dialogs: only for users who actually need
@@ -1375,8 +1365,8 @@ function renderAccessNote(host, acc) {
   if (!host || !acc || acc.state === 'subscribed' || acc.state === 'trial' || acc.state === 'gate_disabled') return;
   const url = joinUrl(acc.subscribe_url);
   const msg = acc.state === 'watermark'
-    ? `💧 Your free posts are used up — every post now includes a promo note. <a href="${url}" target="_blank" rel="noopener">Join the community</a> to remove it.`
-    : `⚠️ You're out of free posts — this post won't publish until you join the paid community. <a href="${url}" target="_blank" rel="noopener">Join →</a>`;
+    ? `💧 Your free posts are used up — every post now includes a promo note. <a href="${escapeHtml(url)}" target="_blank" rel="noopener">Join the community</a> to remove it.`
+    : `⚠️ You're out of free posts — this post won't publish until you join the paid community. <a href="${escapeHtml(url)}" target="_blank" rel="noopener">Join →</a>`;
   host.innerHTML = `<div class="skmw-accdoc">${msg}</div>`;
 }
 
@@ -1872,12 +1862,12 @@ function renderList() {
       ? `<span class="skmw-pill ${p.pin_status === 'failed' ? 'skmw-failed' : 'skmw-pending'}">${pinLabel}</span>`
       : '';
     const grp = p.community_slug
-      ? `<div class="skmw-grp"><span class="skmw-grp-ic">${escapeHtml(p.community_slug.slice(0, 1))}</span><a href="${escapeHtml(p.community_url || ('https://www.skool.com/' + p.community_slug))}" target="_blank" rel="noopener" title="Open community">${escapeHtml(p.community_slug)}</a></div>`
+      ? `<div class="skmw-grp"><span class="skmw-grp-ic">${escapeHtml(p.community_slug.slice(0, 1))}</span><a href="${escapeHtml(skoolUrl(p.community_url) || ('https://www.skool.com/' + encodeURIComponent(p.community_slug)))}" target="_blank" rel="noopener" title="Open community">${escapeHtml(p.community_slug)}</a></div>`
       : '';
     const cd = st === 'pending' && !queued ? `<span class="skmw-cd" data-ts="${d.getTime()}"></span>` : '';
-    const x = queued ? '' : `<button class="skmw-x" data-id="${p.id}" title="Delete from list">✕</button>`;
-    const openUrl = st === 'published' ? ` data-url="${escapeHtml(p.published_url || p.community_url || '')}"` : '';
-    return `<div class="skmw-item" data-id="${p.id}"${openUrl}>
+    const x = queued ? '' : `<button class="skmw-x" data-id="${escapeHtml(p.id)}" title="Delete from list">✕</button>`;
+    const openUrl = st === 'published' ? ` data-url="${escapeHtml(skoolUrl(p.published_url) || skoolUrl(p.community_url))}"` : '';
+    return `<div class="skmw-item" data-id="${escapeHtml(p.id)}"${openUrl}>
       <div class="t">${d.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })} <span class="skmw-pill ${cls}">${label}</span> ${pinBadge} ${cd} ${grp} ${x}</div>
       <div class="c">${p.title ? '<strong>' + escapeHtml(p.title) + '</strong><br>' : ''}${escapeHtml((p.content || '').slice(0, 160) || '(empty)')}</div>
     </div>`;
@@ -1918,7 +1908,7 @@ function renderList() {
       if (queuedNow.has(post.id)) { toast('Already queued for publishing.'); return; }
       if (st === 'pending') { renderEditForm(post, list); return; }
       if (st === 'published') {
-        const url = post.published_url || post.community_url;
+        const url = skoolUrl(post.published_url) || skoolUrl(post.community_url);
         if (url) window.open(url, '_blank', 'noopener');
       }
     });
@@ -2108,7 +2098,7 @@ function observe() {
   obs.observe(document.body, { childList: true, subtree: true });
 }
 async function init() {
-  injectConfirmGuardPatch();
+  window.addEventListener('skmw:confirm-guard', () => toast('🗑 Draft discarded'));
   reportEvent('skool_open');
   injectStyles();
   observe();
